@@ -42,7 +42,7 @@ def combineStats(path, subID, sesID):
 
 parser = argparse.ArgumentParser(description='Read lesion data of LST-AI lesion segmentation.')
 parser.add_argument('-i', '--input_directory', help='Folder of derivatives in BIDS database.', required=True)
-parser.add_argument('-o', '--output_directory', help='Destination folder for the output table with volume stats.', default='/home/twiltgen/media/twiltgen/raid3/Tun/MR_database/Data/Database')
+parser.add_argument('-o', '--output_directory', help='Destination folder for the output table with volume stats (default: current working directory).', default='.')
 
 # read the arguments
 args = parser.parse_args()
