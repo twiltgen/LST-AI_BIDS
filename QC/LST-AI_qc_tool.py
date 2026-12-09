@@ -1,59 +1,53 @@
 #!/usr/bin/env python3
 """
-MRI Quality Control Tool
-========================
+LST-AI Quality Control Tool
+===========================
 
-Generates multi-panel QC snapshots from BIDS MRI data (replicating the R
-PDF workflow) and serves an interactive web-based viewer for quality labelling
-(extending the choroid plexus QC approach).
+Generates multi-panel QC snapshots of the LST-AI lesion segmentation and serves
+an interactive web-based viewer in which every session is graded.
 
-Each snapshot shows a 5 × 4 grid:
-  Row    : axial slice at 40 / 50 / 65 / 70 / 80 % of the z-axis
-  Column 1: T1w (greyscale, intensity clipped at 99.99th percentile)
-  Column 2: FLAIR (greyscale, same percentile clipping)
-  Column 3: T1w + ANNOT lesion location annotation mask (plasma colourmap, α = 1.0)
+Each snapshot shows one row per image and one column per axial slice:
+  Row 1: T1w
+  Row 2: FLAIR
+  Row 3: FLAIR + binary LST-AI lesion mask
+All images are in MNI space, where LST-AI segments the lesions, so T1w, FLAIR
+and mask are co-registered and every session is shown at the same anatomical
+positions.
 
 Usage
 -----
-  # 1. Generate PNG snapshots and manifest
-  python mri_qc_tool.py generate \\
-      --cohort  cohort.csv \\
-      --bids-dir /path/to/BIDS \\
-      --output-dir ./qc_output
+  # 1. Generate PNG snapshots, manifest and viewer
+  python LST-AI_qc_tool.py generate --bids-dir /path/to/BIDS --output-dir ./qc_output
 
-  # 2. Start interactive viewer
-  python mri_qc_tool.py serve --output-dir ./qc_output
+  # 2. Start the interactive viewer
+  python LST-AI_qc_tool.py serve --output-dir ./qc_output
 
   # 3. Generate + serve in one step
-  python mri_qc_tool.py run \\
-      --cohort  cohort.csv \\
-      --bids-dir /path/to/BIDS \\
-      --output-dir ./qc_output
+  python LST-AI_qc_tool.py run --bids-dir /path/to/BIDS --output-dir ./qc_output
+
+Without --cohort, all sessions with an LST-AI lesion mask are included.
 
 Required Python packages
 ------------------------
   pip install nibabel numpy matplotlib pandas
 
-BIDS layout expected
---------------------
-  <bids-dir>/
-    derivatives/<lstai-version>/sub-<ID>/ses-<SES>/temp/
-        sub-<ID>_ses-<SES>_space-mni_T1w.nii.gz
-    derivatives/<lstai-version>/sub-<ID>/ses-<SES>/temp/
-        sub-<ID>_ses-<SES>_space-mni_FLAIR.nii.gz
-    derivatives/<lstai-version>/sub-<ID>/ses-<SES>/temp/
-        sub-<ID>_ses-<SES>_atlas_mask_warped.nii.gz
+Input files (kept by run_lst_ai.py unless --remove_temp is set)
+----------------------------------------------------------------
+  <bids-dir>/derivatives/<lstai-version>/sub-<ID>/[ses-<SES>/]temp/
+      sub-<ID>[_ses-<SES>]_space-mni_T1w.nii.gz
+      sub-<ID>[_ses-<SES>]_space-mni_FLAIR.nii.gz
+      sub-<ID>[_ses-<SES>]_space-mni_seg-lst.nii.gz
 
-Cohort CSV expected columns
----------------------------
-  mr.folder   patient identifier  →  sub-<mr.folder>
-  mr.date     scan date           →  ses-<YYYYMMDD>
-              (accepts YYYY-MM-DD, YYYYMMDD, or session tags like M00/M24)
+Cohort CSV (optional)
+---------------------
+  subject column: mr.folder / subject / sub / participant_id
+  session column: mr.date / session / ses / date (optional)
+                  dates (YYYY-MM-DD, YYYY/MM/DD) are converted to YYYYMMDD
 """
 
 import argparse
 import json
-import os
+import re
 import sys
 import shutil
 import textwrap
@@ -63,6 +57,10 @@ import webbrowser
 from datetime import datetime
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
+
+# The derivatives folder name (lst-ai-v<version>) is defined once in source/utils.py
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "source"))
+from utils import DERIVATIVES_NAME  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Optional imaging imports (only needed for the 'generate' subcommand)
@@ -82,333 +80,234 @@ except ImportError as _exc:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-SLICE_FRACTIONS = [0.10, 0.30, 0.50, 0.70, 0.80]
-COL_TITLES      = ["T1w (MNI)", "T1w + annotation (MNI)", "T1w sagittal (MNI)", "T1w sagittal + annotation (MNI)"]
-ANNOT_ALPHA     = 0.7   
-FIG_DPI         = 150
-FIG_COL_WIDTH   = 4.0   # inches per column
-FIG_ROW_HEIGHT  = 4.0   # inches per row
+# Axial slice positions as fractions of the z-axis. In the LST-AI MNI template
+# they lie at z = -30, -10, +9, +28, +47 and +66 mm (pons/cerebellum up to the
+# high convexity).
+SLICE_FRACTIONS    = [0.25, 0.35, 0.45, 0.55, 0.65, 0.75]
+ROW_TITLES         = ["T1w", "FLAIR", "FLAIR + lesion mask"]
+MASK_ALPHA         = 0.6
+MASK_RGB           = (0.8, 1.0, 0.0)   # neon chartreuse-yellow (#CCFF00)
+DISPLAY_PERCENTILE = 99.5    # upper display limit (percentile of positive voxels)
+FIG_DPI            = 150
+FIG_COL_WIDTH      = 3.5     # inches per column; row height follows the crop aspect
+FIG_HEADER         = 0.9     # inches above the panels for case ID and slice positions
+CROP_PAD           = 8       # voxel margin around the head
+CROP_THR           = 0.01    # signal threshold on the normalised [0, 1] scale
 
-# FreeSurfer colour LUT – common brain-structure labels produced by SAMSEG.
-# Format:  label_id → (R, G, B, A, name)   values 0-255.
-# Source:  $FREESURFER_HOME/FreeSurferColorLUT.txt
-FREESURFER_LUT = {
-    0:   (  0,   0,   0,   0, "Unknown"),
-    1:   ( 70, 130, 180, 255, "Cerebral-Exterior"),
-    2:   (205,  62,  78, 255, "Cerebral-Cortex"),
-    3:   (245, 245, 245, 255, "Cerebral-White-MAtter"),
-    4:   ( 30, 144, 255, 255, "CSF"),
-    5:   ( 50, 205,  50, 255, "Cerebellum"),
-}
+MASK_PATTERN = re.compile(
+    r"^sub-([a-zA-Z0-9]+)(?:_ses-([a-zA-Z0-9]+))?_space-FLAIR_label-lesion_mask\.nii\.gz$")
 
 # ---------------------------------------------------------------------------
 # Image processing helpers
 # ---------------------------------------------------------------------------
 
 def load_volume(path):
-    """Load a NIfTI file and return the voxel data as float32."""
-    return nib.load(str(path)).get_fdata(dtype=np.float32)
+    """Load a NIfTI file in RAS+ orientation; return (voxel data as float32, affine)."""
+    img = nib.as_closest_canonical(nib.load(str(path)))
+    return img.get_fdata(dtype=np.float32), img.affine
 
 
-def clip_and_normalise(data):
-    """Clip at the 99.99th percentile of positive voxels; return [0, 1] array.
-
-    Replicates the R script logic:
-        percentile_9999 = quantile(img[img>0], 0.9999)
-        img[img < 0] = 0; img[img > percentile_9999] = 0
-        rg = range(img); rg[2] = 0.99 * rg[2]
-    """
-    vol = data.copy()
-    vol[vol < 0] = 0.0
+def normalise(data, percentile=DISPLAY_PERCENTILE):
+    """Scale intensities to [0, 1], clipping at the given percentile of positive voxels."""
+    vol = np.clip(data, 0.0, None)
     pos = vol[vol > 0]
     if pos.size == 0:
         return vol
-    vmax = float(np.percentile(pos, 99.99)) * 0.99   # 0.99 matches R's rg[2] = 0.99*rg[2]
+    vmax = float(np.percentile(pos, percentile))
     if vmax <= 0:
         return vol
-    vol = np.clip(vol, 0.0, vmax) / vmax
-    return vol
+    return np.clip(vol / vmax, 0.0, 1.0)
 
 
-def axial_slice(data, fraction):
-    """Extract one axial (z-axis) slice at the given fractional depth.
-
-    Uses ceiling as in the R script: z_dim = ceiling(z * length(img[1,1,]))
-    """
-    z = int(np.ceil(fraction * (data.shape[2] - 1)))
-    z = max(0, min(z, data.shape[2] - 1))
-    return data[:, :, z]
+def slice_index(n, fraction):
+    """Index of the slice at the given fraction of an axis with n slices."""
+    return max(0, min(int(np.ceil(fraction * (n - 1))), n - 1))
 
 
-def sagittal_slice(data, fraction):
-    """Extract one sagittal (x-axis) slice at the given fractional depth."""
-    x = int(np.ceil(fraction * (data.shape[0] - 1)))
-    x = max(0, min(x, data.shape[0] - 1))
-    return data[x, :, :]
+def crop_box(volumes, z_indices):
+    """Return the 2-D box (x0, x1, y0, y1) covering all signal in the given axial
+    slices of all volumes, plus a small margin, to minimise black background."""
+    nx, ny = volumes[0].shape[:2]
+    signal = np.zeros((nx, ny), dtype=bool)
+    for vol in volumes:
+        for z in z_indices:
+            signal |= vol[:, :, z] > CROP_THR
+    if not signal.any():
+        return 0, nx - 1, 0, ny - 1
+    xs, ys = np.where(signal)
+    return (max(0, int(xs.min()) - CROP_PAD), min(nx - 1, int(xs.max()) + CROP_PAD),
+            max(0, int(ys.min()) - CROP_PAD), min(ny - 1, int(ys.max()) + CROP_PAD))
 
 
-def samseg_to_rgba(seg_slice):
-    """Map a 2-D integer label array to an RGBA float32 image.
-
-    Label 0 (background) is fully transparent.  Unknown labels get grey.
-    """
-    h, w = seg_slice.shape
-    rgba = np.zeros((h, w, 4), dtype=np.float32)
-    for label_id in np.unique(seg_slice.astype(np.int32)):
-        if label_id == 0:
-            continue
-        entry = FREESURFER_LUT.get(int(label_id))
-        if entry:
-            r, g, b, a = entry[:4]
-        else:
-            r, g, b, a = 128, 128, 128, 255   # grey for unlisted labels
-        mask = seg_slice.astype(np.int32) == label_id
-        rgba[mask] = [r / 255.0, g / 255.0, b / 255.0, a / 255.0]
+def mask_to_rgba(mask_slice, alpha):
+    """Colour the voxels of a binary mask slice; all other voxels stay transparent."""
+    rgba = np.zeros((*mask_slice.shape, 4), dtype=np.float32)
+    rgba[mask_slice > 0.5] = (*MASK_RGB, alpha)
     return rgba
 
 
-def lstai_to_rgba(lesion_slice):
-    """Map a binary LST-AI lesion mask to a plasma-coloured RGBA overlay.
+# ---------------------------------------------------------------------------
+# Sessions and input files
+# ---------------------------------------------------------------------------
 
-    Non-zero voxels are rendered in bright yellow-orange (plasma 0.85).
-    """
-    rgba = np.zeros((*lesion_slice.shape, 4), dtype=np.float32)
-    mask = lesion_slice > 0.5
-    if mask.any():
-        rgba[mask] = [0.8, 1.0, 0.0, 1.0]   # neon chartreuse-yellow (#CCFF00)
-    return rgba
+def session_stub(sub, ses):
+    """Return the BIDS file prefix and folder parts of a session (sessions are optional)."""
+    if ses:
+        return f"sub-{sub}_ses-{ses}", [f"sub-{sub}", f"ses-{ses}"]
+    return f"sub-{sub}", [f"sub-{sub}"]
+
+
+def input_paths(sub, ses, bids_dir, lstai_ver):
+    """Return the paths of the MNI-space images in the temp folder of a session."""
+    stub, parts = session_stub(sub, ses)
+    temp = Path(bids_dir, "derivatives", lstai_ver, *parts, "temp")
+    return {
+        "T1w":   temp / f"{stub}_space-mni_T1w.nii.gz",
+        "FLAIR": temp / f"{stub}_space-mni_FLAIR.nii.gz",
+        "mask":  temp / f"{stub}_space-mni_seg-lst.nii.gz",
+    }
 
 
 # ---------------------------------------------------------------------------
 # Per-case image generation
 # ---------------------------------------------------------------------------
 
-def generate_case_image(sub, ses, bids_dir, lstai_ver,
-                        output_path, slices=None,
-                        annot_alpha=ANNOT_ALPHA):
-    """Generate a multi-panel QC PNG for one BIDS session.
+def generate_case_image(sub, ses, bids_dir, lstai_ver, output_path,
+                        slices=SLICE_FRACTIONS, mask_alpha=MASK_ALPHA):
+    """Generate the multi-panel QC PNG of one session.
 
-    Returns
-    -------
-    availability : dict
-        Keys has_t1, has_flair, has_annot (bool).
-        If neither T1 nor FLAIR exists, raises FileNotFoundError.
+    Raises FileNotFoundError if one of the input images is missing.
     """
-    if slices is None:
-        slices = SLICE_FRACTIONS
-
-    bids = Path(bids_dir)
-    anat = bids / f"sub-{sub}" / f"ses-{ses}" / "anat"
-    der  = bids / "derivatives"
-
-    t1_path     = (der / lstai_ver  / f"sub-{sub}" / f"ses-{ses}" / "temp"
-                   / f"sub-{sub}_ses-{ses}_space-mni_T1w.nii.gz")
-    flair_path  = (der / lstai_ver  / f"sub-{sub}" / f"ses-{ses}" / "temp"
-                   / f"sub-{sub}_ses-{ses}_space-mni_FLAIR.nii.gz")
-    annot_path  = (der / "FastSurfer-v2.4.2"  / f"sub-{sub}" / f"ses-{ses}" / "anat"
-                   / f"sub-{sub}_ses-{ses}_space-mni_seg_ms.nii.gz")
-
-    has_t1     = t1_path.exists()
-    has_flair  = flair_path.exists()
-    has_annot  = annot_path.exists()
-    availability = dict(has_t1=has_t1, has_flair=has_flair, has_annot=has_annot)
-
-    if not has_t1:
-        raise FileNotFoundError(
-            f"T1w not found for sub-{sub} ses-{ses}")
+    paths = input_paths(sub, ses, bids_dir, lstai_ver)
+    missing = [name for name, path in paths.items() if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"{', '.join(missing)} not found in {paths['mask'].parent}")
 
     # --- Load volumes -------------------------------------------------------
-    t1_norm   = clip_and_normalise(load_volume(t1_path)) if has_t1    else None
-    annot_vol = load_volume(annot_path)                  if has_annot else None
+    t1, affine = load_volume(paths["T1w"])
+    flair, _   = load_volume(paths["FLAIR"])
+    mask, _    = load_volume(paths["mask"])
+    if not (t1.shape == flair.shape == mask.shape):
+        raise ValueError(f"image shapes differ: T1w {t1.shape}, FLAIR {flair.shape}, "
+                         f"mask {mask.shape}")
+    t1, flair = normalise(t1), normalise(flair)
 
-    # Sanity-check spatial dimensions
-    if has_annot and annot_vol.shape != t1_norm.shape:
-        print(f"    [WARN] ANNOT shape {annot_vol.shape} != T1w {t1_norm.shape}; overlay skipped")
-        has_annot = False
-        annot_vol = None
+    # --- Slices and crop (shared by all panels, so they correspond) --------
+    z_indices = [slice_index(t1.shape[2], frac) for frac in slices]
+    z_mm      = [nib.affines.apply_affine(affine, [0, 0, z])[2] for z in z_indices]
+    x0, x1, y0, y1 = crop_box([t1, flair], z_indices)
+    crop = (slice(x0, x1 + 1), slice(y0, y1 + 1))
 
-    # --- Compute tight bounding boxes to minimise black background ----------
-    # For each reference volume (T1, FLAIR) find the 2-D box that covers all
-    # signal voxels (intensity > threshold) across every selected slice, then
-    # add a small margin.  The same box is applied to every panel in that row
-    # pair so spatial correspondence is preserved.
-    _CROP_PAD = 8      # voxel margin around the bounding box
-    _CROP_THR = 0.01   # signal threshold on the normalised [0, 1] scale
-
-    def _crop_box(vol_norm):
-        nx, ny = vol_norm.shape[0], vol_norm.shape[1]
-        x0, x1, y0, y1 = nx, 0, ny, 0
-        for frac in slices:
-            sl = axial_slice(vol_norm, frac)
-            xs, ys = np.where(sl > _CROP_THR)
-            if xs.size == 0:
-                continue
-            x0 = min(x0, int(xs.min()))
-            x1 = max(x1, int(xs.max()))
-            y0 = min(y0, int(ys.min()))
-            y1 = max(y1, int(ys.max()))
-        if x1 < x0:                                  # no signal found – full extent
-            return 0, nx - 1, 0, ny - 1
-        return (max(0,      x0 - _CROP_PAD),
-                min(nx - 1, x1 + _CROP_PAD),
-                max(0,      y0 - _CROP_PAD),
-                min(ny - 1, y1 + _CROP_PAD))
-
-    def _sag_crop_box(vol_norm):
-        ny, nz = vol_norm.shape[1], vol_norm.shape[2]
-        y0, y1, z0, z1 = ny, 0, nz, 0
-        for frac in slices:
-            sl = sagittal_slice(vol_norm, frac)
-            ys, zs = np.where(sl > _CROP_THR)
-            if ys.size == 0:
-                continue
-            y0 = min(y0, int(ys.min()))
-            y1 = max(y1, int(ys.max()))
-            z0 = min(z0, int(zs.min()))
-            z1 = max(z1, int(zs.max()))
-        if y1 < y0:
-            return 0, ny - 1, 0, nz - 1
-        return (max(0,      y0 - _CROP_PAD),
-                min(ny - 1, y1 + _CROP_PAD),
-                max(0,      z0 - _CROP_PAD),
-                min(nz - 1, z1 + _CROP_PAD))
-
-    t1_box     = _crop_box(t1_norm)     if t1_norm is not None else None
-    t1_sag_box = _sag_crop_box(t1_norm) if t1_norm is not None else None
-    # rows 0-1 axial T1, rows 2-3 sagittal T1
-    row_boxes = [t1_box, t1_box, t1_sag_box, t1_sag_box]
+    vx, vy = nib.affines.voxel_sizes(affine)[:2]
+    aspect = vy / vx    # keeps anatomical proportions for anisotropic voxels
 
     # --- Build figure -------------------------------------------------------
-    # Layout: 4 rows (one per modality) × n_cols (one per slice depth)
-    # This landscape orientation fits better in a browser window than the
-    # previous portrait 5×4 grid.
-    n_rows = 4             # T1 axial / T1+annot axial / T1 sagittal / T1+annot sagittal
-    n_cols = len(slices)   # one column per slice depth
-    fig, axes = plt.subplots(n_rows, n_cols,
-                             figsize=(FIG_COL_WIDTH * n_cols,
-                                      FIG_ROW_HEIGHT * n_rows),
-                             squeeze=False)
-    fig.patch.set_facecolor("black")
-    plt.subplots_adjust(left=0.0, right=1.0, top=0.93, bottom=0.0,
-                        hspace=0.02, wspace=0.02)
+    # Layout: one row per image (ROW_TITLES) x one column per slice
+    n_rows, n_cols = len(ROW_TITLES), len(slices)
+    panel_h = FIG_COL_WIDTH * ((y1 - y0 + 1) * vy) / ((x1 - x0 + 1) * vx)
+    fig_w   = FIG_COL_WIDTH * n_cols
+    fig_h   = panel_h * n_rows + FIG_HEADER
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(fig_w, fig_h), squeeze=False)
+    try:
+        fig.patch.set_facecolor("black")
+        plt.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=1.0 - FIG_HEADER / fig_h,
+                            wspace=0.02, hspace=0.02)
 
-    # Each tuple: (background volume, segmentation volume, alpha, overlay type, view)
-    row_vols = [
-        (t1_norm, None,      annot_alpha, None,    "axial"),     # row 0: T1 axial
-        (t1_norm, annot_vol, annot_alpha, "annot", "axial"),     # row 1: T1 + annotation axial
-        (t1_norm, None,      annot_alpha, None,    "sagittal"),  # row 2: T1 sagittal
-        (t1_norm, annot_vol, annot_alpha, "annot", "sagittal"),  # row 3: T1 sagittal + annotation
-    ]
+        # Each tuple: (background volume, show lesion mask)
+        rows = [(t1, False), (flair, False), (flair, True)]
+        for ri, (vol, with_mask) in enumerate(rows):
+            for ci, z in enumerate(z_indices):
+                ax = axes[ri, ci]
+                ax.set_facecolor("black")
+                ax.axis("off")
+                ax.imshow(vol[:, :, z][crop].T, cmap="gray", origin="lower", aspect=aspect,
+                          vmin=0.0, vmax=1.0, interpolation="bilinear")
+                if with_mask:
+                    overlay = mask_to_rgba(mask[:, :, z][crop], mask_alpha)
+                    ax.imshow(overlay.transpose(1, 0, 2), origin="lower", aspect=aspect,
+                              interpolation="nearest")
 
-    for ri, (bg_vol, seg_vol, alpha, overlay_type, view) in enumerate(row_vols):
-        box = row_boxes[ri]
-        slice_fn = sagittal_slice if view == "sagittal" else axial_slice
-        for ci, frac in enumerate(slices):
-            ax = axes[ri, ci]
-            ax.set_facecolor("black")
-            ax.axis("off")
+        # Column headers: z coordinate of the axial slice
+        for ci, z in enumerate(z_mm):
+            axes[0, ci].set_title(f"z = {z:+.0f} mm", color="white",
+                                  fontsize=14, fontweight="bold", pad=4)
 
-            if bg_vol is None:
-                continue
+        # Row labels: image name as text overlay in the first column
+        for ri, title in enumerate(ROW_TITLES):
+            axes[ri, 0].text(
+                0.02, 0.97, title,
+                transform=axes[ri, 0].transAxes,
+                color="white", fontsize=14, fontweight="bold",
+                va="top", ha="left",
+                bbox=dict(facecolor="black", alpha=0.6, pad=2, linewidth=0),
+            )
 
-            sl = slice_fn(bg_vol, frac)
-            if box is not None:
-                x0c, x1c, y0c, y1c = box
-                sl = sl[x0c:x1c + 1, y0c:y1c + 1]
-            # aspect='auto' fills each subplot completely; the crop already
-            # ensures tight framing so no anatomical distortion is visible.
-            ax.imshow(sl.T, cmap="gray", origin="lower", aspect="auto",
-                      vmin=0.0, vmax=1.0, interpolation="bilinear")
+        # Case identifier: top-left of the header strip
+        stub, _ = session_stub(sub, ses)
+        fig.text(0.005, 1.0 - 0.08 / fig_h, stub.replace("_", "  "),
+                 color="yellow", fontsize=20, fontweight="bold", va="top", ha="left")
 
-            if seg_vol is not None:
-                seg_sl = slice_fn(seg_vol, frac)
-                if box is not None:
-                    seg_sl = seg_sl[x0c:x1c + 1, y0c:y1c + 1]
-                overlay_rgba = samseg_to_rgba(seg_sl)
-                ax.imshow(overlay_rgba.transpose(1, 0, 2), origin="lower",
-                          aspect="auto", alpha=alpha,
-                          interpolation="bilinear")
-
-    # Column headers: axial slice depths
-    for ci, frac in enumerate(slices):
-        axes[0, ci].set_title(f"z = {int(frac * 100)}%", color="white",
-                              fontsize=18, fontweight="bold", pad=3)
-
-    # Row labels: modality name as text overlay in the first column
-    for ri, title in enumerate(COL_TITLES):
-        axes[ri, 0].text(
-            0.02, 0.97, title,
-            transform=axes[ri, 0].transAxes,
-            color="white", fontsize=22, fontweight="bold",
-            va="top", ha="left",
-            bbox=dict(facecolor="black", alpha=0.6, pad=2, linewidth=0),
-        )
-
-    # Case identifier: top-left of the figure header strip (above all subplots)
-    fig.text(
-        0.005, 0.972, f"sub-{sub}  ses-{ses}",
-        color="yellow", fontsize=22, fontweight="bold",
-        va="top", ha="left",
-        bbox=dict(facecolor="black", alpha=0.5, pad=2, linewidth=0),
-    )
-
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(output_path), dpi=FIG_DPI, bbox_inches=None,
-                facecolor="black", edgecolor="none")
-    plt.close(fig)
-
-    return availability
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(output_path), dpi=FIG_DPI, facecolor="black", edgecolor="none")
+    finally:
+        plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
-# Cohort CSV parsing
+# Session lists: cohort CSV or all segmented sessions
 # ---------------------------------------------------------------------------
+
+def strip_prefix(value, prefix):
+    value = str(value).strip()
+    return value[len(prefix):] if value.startswith(prefix) else value
+
 
 def parse_session(raw):
-    """Convert various date/session strings to a BIDS session tag (no 'ses-' prefix)."""
-    s = str(raw).strip()
-    # Already a session tag: M00, M24, ses-20230403, etc.
-    if s.startswith("ses-"):
-        return s[4:]
-    if s.startswith("M") and s[1:].isdigit():
-        return s
-    # YYYY-MM-DD or YYYY/MM/DD
+    """Convert a date or session string to a BIDS session label (without 'ses-')."""
+    s = strip_prefix(raw, "ses-")
     for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
         try:
             return datetime.strptime(s, fmt).strftime("%Y%m%d")
         except ValueError:
             pass
-    # Already YYYYMMDD
-    if len(s) == 8 and s.isdigit():
-        return s
-    return s   # fall back to raw value
+    return s   # YYYYMMDD, M00, M24, ... are used as they are
 
 
 def read_cohort(csv_path):
-    """Return list of {'sub': ..., 'ses': ...} dicts from the cohort CSV.
+    """Return a list of {'sub': ..., 'ses': ...} dicts from the cohort CSV.
 
     Accepts column names: mr.folder / subject / sub / participant_id
-                          mr.date  / session / ses / date
+                          mr.date  / session / ses / date (optional)
     """
-    df = pd.read_csv(csv_path)
+    # read as text, so IDs like 001 keep their leading zeros
+    df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
     col_lower = {c.lower(): c for c in df.columns}
 
     def find_col(*candidates):
-        for cand in candidates:
-            if cand in col_lower:
-                return col_lower[cand]
-        raise ValueError(
-            f"Cannot find column matching {candidates} in {list(df.columns)}")
+        return next((col_lower[c] for c in candidates if c in col_lower), None)
 
     sub_col = find_col("mr.folder", "subject", "sub", "participant_id")
-    ses_col = find_col("mr.date",   "session", "ses", "date")
+    ses_col = find_col("mr.date", "session", "ses", "date")
+    if sub_col is None:
+        raise ValueError("Cannot find a subject column (mr.folder, subject, sub, "
+                         f"participant_id) in {list(df.columns)}")
 
     cases = []
     for _, row in df.iterrows():
-        sub = str(row[sub_col]).strip()
-        ses = parse_session(row[ses_col])
-        if sub and ses:
+        sub = strip_prefix(row[sub_col], "sub-")
+        ses = parse_session(row[ses_col]) if ses_col else ""
+        if sub:
             cases.append({"sub": sub, "ses": ses})
+    return cases
+
+
+def find_sessions(deriv_dir):
+    """Return all sessions with an LST-AI lesion mask in the derivatives folder."""
+    cases = []
+    for path in sorted(Path(deriv_dir).rglob("*_space-FLAIR_label-lesion_mask.nii.gz")):
+        match = MASK_PATTERN.match(path.name)
+        if match:
+            cases.append({"sub": match.group(1), "ses": match.group(2) or ""})
     return cases
 
 
@@ -424,50 +323,49 @@ def cmd_generate(args):
         )
 
     output_dir = Path(args.output_dir)
-    img_dir    = output_dir / "images"
+    deriv_dir  = Path(args.bids_dir, "derivatives", args.lstai_version)
+    if not deriv_dir.is_dir():
+        sys.exit(f"[ERROR] LST-AI derivatives folder not found: {deriv_dir}")
+    img_dir = output_dir / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[generate] Cohort    : {args.cohort}")
-    print(f"[generate] BIDS dir  : {args.bids_dir}")
-    print(f"[generate] Output dir: {output_dir}")
+    print(f"[generate] Cohort     : {args.cohort or 'all sessions with a lesion mask'}")
+    print(f"[generate] Derivatives: {deriv_dir}")
+    print(f"[generate] Output dir : {output_dir}")
 
-    cases = read_cohort(args.cohort)
-    print(f"[generate] Cases     : {len(cases)}")
+    cases = read_cohort(args.cohort) if args.cohort else find_sessions(deriv_dir)
+    print(f"[generate] Sessions   : {len(cases)}")
 
-    slices = [float(s) for s in args.slices]
-
-    # Initialise label file if it does not yet exist
+    # Initialise label file if it does not yet exist (existing grades are kept)
     labels_path = output_dir / "qc_labels.json"
     if not labels_path.exists():
         labels_path.write_text("{}", encoding="utf-8")
 
     manifest = []
-    n_ok = n_skip = n_err = 0
+    n_ok = n_cached = n_skip = n_err = 0
 
     for i, case in enumerate(cases, 1):
         sub, ses = case["sub"], case["ses"]
-        key     = f"sub-{sub}_ses-{ses}"
-        out_png = img_dir / f"{key}.png"
+        key, _   = session_stub(sub, ses)
+        out_png  = img_dir / f"{key}.png"
 
         print(f"  [{i:>4}/{len(cases)}] {key}", end="", flush=True)
 
         # Re-use cached PNG unless --force was passed
-        if out_png.exists() and not getattr(args, "force", False):
-            print(" (cached)")
-            avail = {k: True for k in ("has_t1", "has_flair",
-                                       "has_annot")}
+        if out_png.exists() and not args.force:
+            print("  (cached)")
+            n_cached += 1
         else:
             try:
-                avail = generate_case_image(
+                generate_case_image(
                     sub=sub, ses=ses,
                     bids_dir=args.bids_dir,
                     lstai_ver=args.lstai_version,
                     output_path=out_png,
-                    slices=slices,
-                    annot_alpha=args.annot_alpha,
+                    slices=args.slices,
+                    mask_alpha=args.mask_alpha,
                 )
-                flags = "  ".join(k for k, v in avail.items() if v)
-                print(f"  OK  [{flags}]")
+                print("  OK")
                 n_ok += 1
             except FileNotFoundError as exc:
                 print(f"  [SKIP] {exc}")
@@ -479,13 +377,10 @@ def cmd_generate(args):
                 continue
 
         manifest.append({
-            "key":       key,
-            "sub":       sub,
-            "ses":       ses,
-            "snap":      f"images/{key}.png",
-            "has_t1":    avail["has_t1"],
-            "has_flair": avail["has_flair"],
-            "has_annot":avail["has_annot"],
+            "key":  key,
+            "sub":  sub,
+            "ses":  ses,
+            "snap": f"images/{key}.png",
         })
 
     # Save manifest
@@ -495,11 +390,15 @@ def cmd_generate(args):
     # Write HTML viewer
     _write_html_viewer(output_dir)
 
-    print(f"\n[generate] Done  –  {n_ok} generated, {n_skip} skipped, {n_err} errors")
+    print(f"\n[generate] Done  -  {n_ok} generated, {n_cached} cached, "
+          f"{n_skip} skipped, {n_err} errors")
+    if n_skip:
+        print("[generate] Skipped sessions have no MNI-space images in their temp folder. "
+              "These are only kept when run_lst_ai.py runs without --remove_temp.")
     print(f"[generate] Manifest : {manifest_path}")
     print(f"[generate] Viewer   : {output_dir / 'index.html'}")
     print(f"\nTo start the viewer:\n"
-          f"  python {Path(__file__).name} serve --output-dir {output_dir}\n")
+          f"  python {sys.argv[0]} serve --output-dir {output_dir}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -632,11 +531,12 @@ def cmd_serve(args):
     # Refresh HTML viewer to the latest template
     _write_html_viewer(output_dir)
 
-    server          = HTTPServer(("0.0.0.0", args.port), QCHandler)
+    server          = HTTPServer((args.host, args.port), QCHandler)
     server.root     = output_dir
     server._save_count = 0
 
-    url = f"http://localhost:{args.port}"
+    host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0", "") else args.host
+    url  = f"http://{host}:{args.port}"
     print(f"[serve] QC viewer   : {url}")
     print(f"[serve] Output dir  : {output_dir}")
     print(f"[serve] Press Ctrl+C to stop\n")
@@ -666,7 +566,7 @@ _HTML_TEMPLATE = """\
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MRI QC Viewer</title>
+<title>LST-AI QC Viewer</title>
 <style>
 /* ── reset ──────────────────────────────────────────────────────────────── */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -692,12 +592,6 @@ body {
 }
 #nav-counter { color: #2ecc71; font-weight: 700; font-size: 13px; white-space: nowrap; }
 #case-key    { color: #bbb; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#avail-tags  { display: flex; gap: 4px; flex-shrink: 0; }
-.avail-tag {
-  padding: 1px 7px; border-radius: 10px; font-size: 10px; font-weight: 600;
-}
-.avail-yes { background: #1a3a2a; color: #52c41a; }
-.avail-no  { background: #3a1a1a; color: #ff4d4f; }
 
 #img-wrap {
   flex: 1; overflow: auto; display: flex;
@@ -859,7 +753,6 @@ body {
   <div id="img-header">
     <span id="nav-counter">&ndash;</span>
     <span id="case-key"></span>
-    <div id="avail-tags"></div>
     <button id="fit-toggle" onclick="toggleFitMode()"
             title="Toggle between scrollable full size and fit-to-page">
       &#8597; Fit page
@@ -874,7 +767,7 @@ body {
 <!-- ── Right: controls panel ─────────────────────────────────────────────── -->
 <div id="panel">
 
-  <div id="panel-title">MRI QC Viewer</div>
+  <div id="panel-title">LST-AI QC Viewer</div>
 
   <div id="panel-progress">
     <div id="progress-wrap"><div id="progress-bar" style="width:0%"></div></div>
@@ -903,11 +796,17 @@ body {
       <button class="qc-btn btn-bad"    data-val="0"  onclick="setLabel('T1w','0')">Bad</button>
       <button class="qc-btn btn-unsure" data-val="-1" onclick="setLabel('T1w','-1')">Unsure</button>
     </div>
-    <div class="mod-row" data-mod="ANNOT">
-      <span class="mod-label">ANNOT</span>
-      <button class="qc-btn btn-good"   data-val="1"  onclick="setLabel('ANNOT','1')">Good</button>
-      <button class="qc-btn btn-bad"    data-val="0"  onclick="setLabel('ANNOT','0')">Bad</button>
-      <button class="qc-btn btn-unsure" data-val="-1" onclick="setLabel('ANNOT','-1')">Unsure</button>
+    <div class="mod-row" data-mod="FLAIR">
+      <span class="mod-label">FLAIR</span>
+      <button class="qc-btn btn-good"   data-val="1"  onclick="setLabel('FLAIR','1')">Good</button>
+      <button class="qc-btn btn-bad"    data-val="0"  onclick="setLabel('FLAIR','0')">Bad</button>
+      <button class="qc-btn btn-unsure" data-val="-1" onclick="setLabel('FLAIR','-1')">Unsure</button>
+    </div>
+    <div class="mod-row" data-mod="Lesion">
+      <span class="mod-label">Lesion</span>
+      <button class="qc-btn btn-good"   data-val="1"  onclick="setLabel('Lesion','1')">Good</button>
+      <button class="qc-btn btn-bad"    data-val="0"  onclick="setLabel('Lesion','0')">Bad</button>
+      <button class="qc-btn btn-unsure" data-val="-1" onclick="setLabel('Lesion','-1')">Unsure</button>
     </div>
     <div class="nav-row">
       <button class="nav-btn" onclick="navigate(-1)">&#8592; Prev</button>
@@ -926,9 +825,9 @@ body {
 
 <script>
 // ── State ───────────────────────────────────────────────────────────────────
-const MODALITIES  = ['T1w', 'ANNOT'];
+const MODALITIES  = ['T1w', 'FLAIR', 'Lesion'];
 let manifest      = [];   // full list from manifest.json
-let labels        = {};   // key -> {T1w, ANNOT, comment}
+let labels        = {};   // key -> {T1w, FLAIR, Lesion, comment}
 let filtered      = [];   // indices into manifest[] after current filter
 let currentFilter = 'all';
 let currentIdx    = 0;    // index into filtered[]
@@ -943,28 +842,13 @@ async function init() {
     ]);
     manifest = await mRes.json();
     const raw = await lRes.json();
-    // Normalise to per-modality objects; migrate legacy single-label formats
-    const legacyMap = {'Good':'1', 'Bad':'0', 'Unsure':'-1'};
-    const emptyEntry = () => ({T1w:'', ANNOT:'', comment:''});
+    // One grade per modality plus a comment for every session
     for (const item of manifest) {
-      const v = raw[item.key];
-      if (!v) {
-        labels[item.key] = emptyEntry();
-      } else if (typeof v === 'string') {
-        // Very old format: bare string "Good"/"Bad"/"Unsure" or "1"/"0"/"-1"
-        const lbl = legacyMap[v] ?? v;
-        labels[item.key] = {T1w:lbl, ANNOT:lbl, comment:''};
-      } else if (v.label !== undefined) {
-        // Old format: {label, comment} → apply to all modalities
-        const lbl = legacyMap[v.label] ?? v.label;
-        labels[item.key] = {T1w:lbl, ANNOT:lbl, comment:v.comment||''};
-      } else {
-        // Current per-modality format
-        labels[item.key] = {
-          T1w:    v.T1w    || '',
-          ANNOT: v.ANNOT || '', comment: v.comment || ''
-        };
-      }
+      const v = raw[item.key] || {};
+      const e = emptyEntry();
+      MODALITIES.forEach(m => { e[m] = v[m] || ''; });
+      e.comment = v.comment || '';
+      labels[item.key] = e;
     }
   } catch (e) {
     document.getElementById('img-placeholder').textContent =
@@ -1051,7 +935,7 @@ function showCase(fi) {
   currentIdx = fi;
 
   const item  = manifest[filtered[fi]];
-  const entry = labels[item.key] || {T1w:'', ANNOT:'', comment:''};
+  const entry = labels[item.key] || emptyEntry();
 
   // Image
   const img = document.getElementById('qc-image');
@@ -1065,15 +949,6 @@ function showCase(fi) {
   document.getElementById('nav-counter').textContent =
     (fi + 1) + ' / ' + filtered.length;
   document.getElementById('case-key').textContent = item.key;
-
-  // Availability tags
-  const tagDefs = [
-    ['has_t1', 'T1'],
-    ['has_annot', 'ANNOT']
-  ];
-  document.getElementById('avail-tags').innerHTML = tagDefs.map(([k, n]) =>
-    '<span class="avail-tag ' + (item[k] ? 'avail-yes' : 'avail-no') + '">' + n + '</span>'
-  ).join('');
 
   // Comment field
   document.getElementById('comment-input').value = entry.comment || '';
@@ -1095,12 +970,13 @@ function clearViewer() {
   ph.textContent    = 'No sessions match this filter.';
   document.getElementById('nav-counter').textContent = '0 / 0';
   document.getElementById('case-key').textContent    = '';
-  document.getElementById('avail-tags').innerHTML    = '';
 }
 
 // ── Labelling ────────────────────────────────────────────────────────────────
 function emptyEntry() {
-  return {T1w:'', ANNOT:'', comment:''};
+  const e = {comment: ''};
+  MODALITIES.forEach(m => { e[m] = ''; });
+  return e;
 }
 
 function refreshButtons(key) {
@@ -1122,7 +998,7 @@ function setLabel(mod, val) {
   refreshButtons(item.key);
   updateProgress();
   renderSidebar();
-  // Auto-advance once all 4 modalities are labeled
+  // Auto-advance once all modalities are labeled
   if (currentFilter === 'all' && isFullyLabeled(item.key)) {
     const next = nextUnlabeled(currentIdx);
     if (next !== null) showCase(next);
@@ -1199,23 +1075,20 @@ async function saveLabels(partial) {
   } catch (e) {
     // Fallback to localStorage
     console.warn('Server save failed, using localStorage:', e);
-    localStorage.setItem('mri_qc_labels', JSON.stringify(labels));
+    localStorage.setItem('lstai_qc_labels', JSON.stringify(labels));
   }
 }
 
 // ── Export CSV ───────────────────────────────────────────────────────────────
 function exportCSV() {
-  const header = ['key','sub','ses','T1w','ANNOT','comment',
-                  'has_t1','has_annot'];
+  const header = ['key', 'sub', 'ses', ...MODALITIES, 'comment'];
   const rows   = [header];
   for (const item of manifest) {
     const e = labels[item.key] || emptyEntry();
     rows.push([
       item.key, item.sub, item.ses,
-      e.T1w || '', e.ANNOT || '',
+      ...MODALITIES.map(m => e[m] || ''),
       (e.comment || '').replace(/"/g, '""'),
-      item.has_t1    ? 1 : 0,
-      item.has_annot ? 1 : 0,
     ]);
   }
   const csv  = rows.map(r => r.map(c => '"' + c + '"').join(',')).join('\\n');
@@ -1266,8 +1139,8 @@ init();
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        prog="mri_qc_tool.py",
-        description="MRI & segmentation quality control – snapshot generator + interactive viewer",
+        prog=Path(__file__).name,
+        description="LST-AI lesion segmentation quality control - snapshot generator + interactive viewer",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             subcommands:
@@ -1276,16 +1149,15 @@ def parse_args():
               run        Generate snapshots then immediately start the viewer
 
             examples:
-              python3 mri_qc_tool.py generate \\
-                  --cohort data_QC_2024_07-12.csv \\
-                  --bids-dir /mnt/raid3/Database_BIDS \\
-                  --output-dir ./qc_output_2024
+              python3 LST-AI_qc_tool.py generate \\
+                  --bids-dir /path/to/BIDS \\
+                  --output-dir ./qc_output
 
-              python3 mri_qc_tool.py serve --output-dir ./qc_output_2024
+              python3 LST-AI_qc_tool.py serve --output-dir ./qc_output
 
-              python3 mri_qc_tool.py run \\
-                  --cohort data_QC_2024_07-12.csv \\
-                  --bids-dir /mnt/raid3/Database_BIDS
+              python3 LST-AI_qc_tool.py run \\
+                  --cohort cohort.csv \\
+                  --bids-dir /path/to/BIDS
         """),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1297,24 +1169,27 @@ def parse_args():
                        help="Output directory [%(default)s]")
 
     def add_generate(p):
-        p.add_argument("--cohort",         required=True,
-                       help="CSV file with mr.folder and mr.date columns")
         p.add_argument("--bids-dir",       required=True,
                        help="Root BIDS directory")
-        p.add_argument("--lstai-version",  default="lst-ai-v1.1.0",
+        p.add_argument("--cohort",         default=None,
+                       help="CSV file with subject and session columns "
+                            "[all sessions with a lesion mask]")
+        p.add_argument("--lstai-version",  default=DERIVATIVES_NAME,
                        help="LST-AI derivatives folder name [%(default)s]")
-        p.add_argument("--slices", nargs="+",
-                       default=["0.20","0.30","0.40","0.55","0.70"],
-                       metavar="FRAC",
-                       help="Axial slice fractions [%(default)s]")
-        p.add_argument("--annot-alpha", type=float, default=ANNOT_ALPHA,
-                       help="ANNOT overlay opacity [%(default)s]")
+        p.add_argument("--slices", nargs="+", type=float,
+                       default=SLICE_FRACTIONS, metavar="FRAC",
+                       help="Axial slice positions as fractions of the z-axis [%(default)s]")
+        p.add_argument("--mask-alpha", type=float, default=MASK_ALPHA,
+                       help="Lesion mask overlay opacity [%(default)s]")
         p.add_argument("--force", action="store_true",
                        help="Regenerate even when a PNG already exists")
 
     def add_serve(p):
         p.add_argument("--port",       type=int, default=8766,
                        help="HTTP port [%(default)s]")
+        p.add_argument("--host",       default="127.0.0.1",
+                       help="Address the server listens on; use 0.0.0.0 to allow "
+                            "access from other machines [%(default)s]")
         p.add_argument("--no-browser", action="store_true",
                        help="Do not open a browser tab automatically")
 
