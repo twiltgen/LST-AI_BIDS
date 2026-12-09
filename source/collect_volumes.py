@@ -2,7 +2,7 @@ import argparse
 import os
 import pandas as pd
 
-from utils import getfileList, getSessionID, getSubjectID
+from utils import getfileList, getSessionID, getSubjectID, DERIVATIVES_NAME
 
 def combineStats(path, subID, sesID):
     '''
@@ -11,7 +11,7 @@ def combineStats(path, subID, sesID):
     Parameters:
     -----------
     path : str
-        Path to the BIDS derivatives directory (e.g., .../Database_BIDS/derivatives/lst-ai-v1.1.0)
+        Path to the BIDS derivatives directory (e.g., .../Database_BIDS/derivatives/lst-ai-v2.0.0rc1)
     subID : str
         Subject ID of the current session
     sesID : str
@@ -48,7 +48,7 @@ parser.add_argument('-o', '--output_directory', help='Destination folder for the
 args = parser.parse_args()
 
 # define path of the derivatives folder
-derivatives_dir = os.path.join(args.input_directory, "derivatives/lst-ai-v1.1.0")
+derivatives_dir = os.path.join(args.input_directory, "derivatives", DERIVATIVES_NAME)
 
 # get a list with the paths of the LST-AI lesion segmentation files 
 # (we do this because we only want subject- and session-IDs for the cases that have been successfully segmented by SAMSEG)

@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import pandas as pd
 
-from utils import getfileList, getSessionID, getSubjectID
+from utils import getfileList, getSessionID, getSubjectID, DERIVATIVES_NAME
 
 ####################################################
 # main script
@@ -16,7 +16,7 @@ parser.add_argument('-o', '--output_directory', help='Destination folder for the
 args = parser.parse_args()
 
 # define path of the derivatives folder
-derivatives_dir = os.path.join(args.input_directory, "derivatives/lst-ai-v1.1.0")
+derivatives_dir = os.path.join(args.input_directory, "derivatives", DERIVATIVES_NAME)
 
 # get a list with all subject folders in the database
 T1w_list = getfileList(path = args.input_directory, 

@@ -5,15 +5,16 @@ import datetime
 import subprocess
 from pathlib import Path
 import multiprocessing
-from utils import getSessionID, getSubjectID, split_list, getfileList, availability_check
+from utils import getSessionID, getSubjectID, split_list, getfileList, availability_check, check_lstai_version, DERIVATIVES_NAME
 
 def process_lst_ai(dirs, derivatives_dir, clipping, lesion_thresh, remove_temp=False, probmap=False, use_cpu=False, threads=8):
     """
-    This function applies LST-AI lesion segmentation and also applies required pre-processing steps of the T1w and FLAIR images. 
-    Pre-processing includes skull-stripping and image registration. 
+    This function applies LST-AI (v2.0.0rc1) lesion segmentation and also applies required pre-processing steps of the T1w and FLAIR images.
+    Pre-processing includes skull-stripping and image registration. Lesions are annotated (periventricular, juxtacortical,
+    subcortical, infratentorial) based on a FastSurfer segmentation of the T1w image, which LST-AI runs internally.
     We use the original T1w and FLAIR images as input.
-    Next, we check if SAMSEG segmentation was successful by making sure that the space-orig_seg-lst.nii.gz file was generated.
-    All resulting files are saved to a temp folder and the segmentation files are save to anat folderin derivatives. 
+    Next, we check if LST-AI was successful by making sure that the space-flair_seg-lst.nii.gz and space-flair_desc-annotated_seg-lst.nii.gz files were generated.
+    All auxiliary files are saved to a temp folder and the segmentation files are saved to the anat folder in derivatives.
     In order to be compliant with BIDS convention, we rename the output files. 
     Optionally, the output folder can be deleted (e.g., to clean up if it is not needed anymore)
 
@@ -166,7 +167,7 @@ if __name__ == "__main__":
     
     parser.add_argument('--probability_map', 
                         dest='probability_map',
-                        help='Use the --probability-map flag if you want to generate probability maps.', 
+                        help='Use the --probability_map flag if you want to generate probability maps (saved in the temp folder, cannot be combined with --remove_temp).',
                         action='store_true',
                         default=False)
 
@@ -179,12 +180,19 @@ if __name__ == "__main__":
     
     parser.add_argument('--lesion_threshold',
                         dest='lesion_threshold',
-                        help='Minimum lesion volume threshold',
+                        help='Minimum lesion volume in mm³, smaller lesions are removed from the mask (default: 0, i.e., no size filtering)',
                         type=int,
                         default=0)
     
     # read the arguments
     args = parser.parse_args()
+
+    # LST-AI only writes the probability maps to the temp folder, so they would be deleted with --remove_temp
+    if args.probability_map and args.remove_temp:
+        parser.error('--probability_map requires the temp folder, where LST-AI saves the probability maps. Remove --remove_temp.')
+
+    # make sure that the installed LST-AI version matches the version of the derivatives folder
+    check_lstai_version()
 
     if args.cpu:
         use_cpu = True
@@ -201,7 +209,7 @@ if __name__ == "__main__":
 
 
     # generate derivatives
-    derivatives_dir = os.path.join(input_path, "derivatives/lst-ai-v1.1.0")
+    derivatives_dir = os.path.join(input_path, "derivatives", DERIVATIVES_NAME)
     if not os.path.exists(derivatives_dir):
         Path(derivatives_dir).mkdir(parents=True, exist_ok=True)
 

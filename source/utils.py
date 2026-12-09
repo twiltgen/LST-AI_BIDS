@@ -2,6 +2,37 @@ import os
 import shutil
 from pathlib import Path
 import re
+from importlib import metadata
+
+# LST-AI version these scripts are written for. It also names the BIDS derivatives
+# folder, so results of different LST-AI versions never end up in the same folder.
+LSTAI_VERSION = '2.0.0rc1'
+DERIVATIVES_NAME = f'lst-ai-v{LSTAI_VERSION}'
+
+def check_lstai_version(expected=LSTAI_VERSION):
+    """
+    This function checks that the LST-AI version installed in the current Python environment
+    matches the version these scripts are written for (and the derivatives folder is named after).
+
+    Parameters:
+    -----------
+    expected : str
+        Expected LST-AI version (e.g., "2.0.0rc1")
+
+    Returns:
+    --------
+    None
+        Raises a RuntimeError if a different LST-AI version is installed. Only prints a warning if
+        LST-AI is not installed in this environment (e.g., when the lst command comes from another one).
+    """
+    try:
+        installed = metadata.version('lst-ai')
+    except metadata.PackageNotFoundError:
+        print(f'WARNING: LST-AI is not installed in this Python environment, cannot verify that the lst command is version {expected}.')
+        return
+    if installed != expected:
+        raise RuntimeError(f'These scripts are written for LST-AI {expected}, but LST-AI {installed} is installed. '
+                           f'Activate the LST-AI {expected} environment or update LSTAI_VERSION in utils.py.')
 
 # bids helpers
 def getSubjectID(path):
